@@ -1,0 +1,4 @@
+# Testcontainers dependencies for build validation
+testcontainers>=4.0.0
+docker>=6.0.0
+

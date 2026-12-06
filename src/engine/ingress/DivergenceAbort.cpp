@@ -1,46 +1,19 @@
-// EPIC 10.2: FMEA Abort Logic - Implementation
+// src/engine/ingress/DivergenceAbort.cpp
+// EPIC 10.2: FMEA Abort Logic - Fail-Closed Error Handling
 // Copyright 2026, University of Freiburg
 // Chair of Algorithms and Data Structures
-// Author: Agent 7 - FMEA Abort Logic
 
 #include "DivergenceAbort.h"
 
-#include <chrono>
 #include <cstdio>
-#include <ctime>
-#include <iomanip>
-#include <iostream>
-#include <sstream>
+#include <cstring>
 
 namespace qlever::ingress {
 
 namespace {
 
-// ============================================================================
-// INTERNAL: Timestamp formatting for abort logs
-// ============================================================================
-
-std::string getCurrentTimestamp() noexcept {
-  auto now = std::chrono::system_clock::now();
-  auto time_t_now = std::chrono::system_clock::to_time_t(now);
-  auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(
-                now.time_since_epoch()) % 1000;
-
-  std::tm tm_buf;
-  std::tm* tm_ptr = std::localtime_r(&time_t_now, &tm_buf);
-
-  std::ostringstream oss;
-  oss << std::put_time(tm_ptr, "%Y-%m-%d %H:%M:%S")
-      << '.' << std::setfill('0') << std::setw(3) << ms.count();
-  return oss.str();
-}
-
-// ============================================================================
-// INTERNAL: Category to string conversion
-// ============================================================================
-
-const char* categoryToString(AbortCategory category) noexcept {
-  switch (category) {
+const char* categoryToString(AbortCategory c) noexcept {
+  switch (c) {
     case AbortCategory::HASH_MISMATCH:
       return "HASH_MISMATCH";
     case AbortCategory::CORRUPT_INDEX_DATA:
@@ -62,98 +35,76 @@ const char* categoryToString(AbortCategory category) noexcept {
     case AbortCategory::INTERNAL_ERROR:
       return "INTERNAL_ERROR";
     default:
-      return "UNKNOWN_CATEGORY";
+      return "UNKNOWN";
   }
 }
 
-// ============================================================================
-// INTERNAL: Flush all caches (best-effort, no throws)
-// ============================================================================
-
-void flushCaches() noexcept {
-  // Flush stdout/stderr to ensure all logs are written
-  std::fflush(stdout);
-  std::fflush(stderr);
-  std::cout.flush();
-  std::cerr.flush();
-
-  // Note: Cache flushing for QLever-specific caches would go here
-  // For now, we ensure standard streams are flushed
+void writeSv(FILE* f, std::string_view sv) noexcept {
+  if (!f || sv.empty()) return;
+  (void)std::fwrite(sv.data(), 1, sv.size(), f);
 }
 
-// ============================================================================
-// INTERNAL: Emergency shutdown (release resources)
-// ============================================================================
-
-void emergencyShutdown() noexcept {
-  // Best-effort cleanup before abort
-  // Do NOT attempt to close files or release memory that might be corrupt
-
-  flushCaches();
-
-  // Sync filesystem (best effort)
-  // sync(); // Requires unistd.h - deferred for portability
+void writeLine(FILE* f, const char* s) noexcept {
+  if (!f || !s) return;
+  (void)std::fwrite(s, 1, std::strlen(s), f);
+  (void)std::fwrite("\n", 1, 1, f);
 }
 
-}  // anonymous namespace
+}  // namespace
 
-// ============================================================================
-// PUBLIC API: DivergenceAbort implementation
-// ============================================================================
+[[noreturn]] void DivergenceAbort(const AbortContext& ctx) noexcept {
+  // Fail-closed: produce a deterministic, low-allocation diagnostic record
+  // and terminate immediately with a stable exit code.
 
-[[noreturn]] void DivergenceAbort(const AbortContext& context) noexcept {
-  // STEP 1: Log error to stderr (atomic write, no buffering)
-  std::ostringstream log_message;
+  FILE* f = stderr;
+  writeLine(f, "==================== QLEVER DIVERGENCE ABORT ====================");
 
-  log_message << "\n"
-              << "============================================================\n"
-              << "DIVERGENCE ABORT - FAIL-CLOSED SHUTDOWN\n"
-              << "============================================================\n"
-              << "Timestamp:  " << getCurrentTimestamp() << "\n"
-              << "Category:   " << categoryToString(context.category) << "\n"
-              << "Location:   " << context.file << ":" << context.line << "\n"
-              << "Function:   " << context.function << "\n"
-              << "Message:    " << context.message << "\n";
+  writeLine(f, "Category:");
+  writeLine(f, categoryToString(ctx.category));
 
-  // Add category-specific diagnostics
-  switch (context.category) {
-    case AbortCategory::HASH_MISMATCH:
-      log_message << "Expected Hash: 0x" << std::hex << context.expected_hash << "\n"
-                  << "Actual Hash:   0x" << std::hex << context.actual_hash << "\n";
-      break;
-
-    case AbortCategory::OUT_OF_MEMORY:
-      log_message << "Requested:  " << context.resource_requested << " bytes\n"
-                  << "Available:  " << context.resource_available << " bytes\n";
-      break;
-
-    default:
-      // No additional diagnostics
-      break;
+  writeLine(f, "Location:");
+  if (ctx.file) {
+    (void)std::fprintf(f, "%s:%d\n", ctx.file, ctx.line);
+  } else {
+    writeLine(f, "(unknown)");
   }
 
-  log_message << "============================================================\n"
-              << "System integrity compromised. Aborting to prevent partial results.\n"
-              << "Exit code: 42 (DIVERGENCE_ABORT)\n"
-              << "============================================================\n";
+  writeLine(f, "Function:");
+  if (ctx.function) {
+    writeLine(f, ctx.function);
+  } else {
+    writeLine(f, "(unknown)");
+  }
 
-  // Write to stderr (unbuffered, atomic)
-  std::cerr << log_message.str() << std::flush;
+  writeLine(f, "Message:");
+  writeSv(f, ctx.message);
+  (void)std::fwrite("\n", 1, 1, f);
 
-  // Also write to stderr using C API (in case C++ streams are corrupted)
-  std::fprintf(stderr, "%s", log_message.str().c_str());
-  std::fflush(stderr);
+  if (ctx.category == AbortCategory::HASH_MISMATCH) {
+    writeLine(f, "Hash details:");
+    (void)std::fprintf(f, "expected=0x%016llx actual=0x%016llx\n",
+                       static_cast<unsigned long long>(ctx.expected_hash),
+                       static_cast<unsigned long long>(ctx.actual_hash));
+  }
 
-  // STEP 2: Emergency shutdown (flush caches, close files)
-  emergencyShutdown();
+  if (ctx.category == AbortCategory::OUT_OF_MEMORY ||
+      ctx.category == AbortCategory::RESOURCE_LIMIT_EXCEEDED ||
+      ctx.category == AbortCategory::GUARD_BREACH) {
+    if (ctx.resource_requested || ctx.resource_available) {
+      writeLine(f, "Resource details:");
+      (void)std::fprintf(f, "requested=%zu available=%zu\n",
+                         ctx.resource_requested, ctx.resource_available);
+    }
+  }
 
-  // STEP 3: Exit with code 42 (DIVERGENCE_ABORT exit code)
-  // Do NOT use std::exit() - it runs destructors which might fail
-  // Use _Exit() for immediate termination without cleanup
+  writeLine(f, "==================================================================");
+
+  // Flush stdio deterministically, then terminate.
+  (void)std::fflush(stderr);
+  (void)std::fflush(stdout);
+
+  // Stable exit code for monitoring and crash triage.
   std::_Exit(42);
-
-  // Unreachable, but silence compiler warnings
-  __builtin_unreachable();
 }
 
 }  // namespace qlever::ingress

@@ -1,71 +1,66 @@
+// src/engine/ingress/SimdJsonIngressWrapper.h
 // EPIC 7: SIMD-Accelerated JSON-LD Ingress Wrapper
-// Wraps simdjson behind QLever-owned interface with error codes
-// Implements shared invariant: silence + determinism + error codes
+// Copyright 2026, University of Freiburg
+// Chair of Algorithms and Data Structures
 
-#ifndef QLEVER_ENGINE_INGRESS_SIMD_JSON_INGRESS_WRAPPER_H
-#define QLEVER_ENGINE_INGRESS_SIMD_JSON_INGRESS_WRAPPER_H
+#ifndef QLEVER_ENGINE_INGRESS_SIMDJSON_INGRESS_WRAPPER_H
+#define QLEVER_ENGINE_INGRESS_SIMDJSON_INGRESS_WRAPPER_H
 
+#include <cstdint>
 #include <string>
 #include <string_view>
 
-#include "ErrorCodes.h"
+#include "IngressDigest.h"
 #include "IngressResult.h"
 
 namespace qlever::ingress {
 
+// Thin, deterministic SIMD JSON wrapper:
+// - validates JSON syntax (simdjson)
+// - rejects obvious non-JSON formats (turtle/rdfxml/ntriples heuristics)
+// - canonicalizes JSON (sorted object keys, stable string escaping, minified)
+// - computes deterministic SHA256 digest via IngressDigest
 class SimdJsonIngressWrapper {
  public:
-  SimdJsonIngressWrapper() = default;
-  ~SimdJsonIngressWrapper() = default;
+  // Full pipeline: validate + canonicalize + digest.
+  static IngressResult parseJsonLd(std::string_view json_input) noexcept;
 
-  // Deleted copy/move constructors (stateless wrapper)
-  SimdJsonIngressWrapper(const SimdJsonIngressWrapper&) = delete;
-  SimdJsonIngressWrapper(SimdJsonIngressWrapper&&) = delete;
-  SimdJsonIngressWrapper& operator=(const SimdJsonIngressWrapper&) = delete;
-  SimdJsonIngressWrapper& operator=(SimdJsonIngressWrapper&&) = delete;
+  // Only structural validation (fast). No canonicalization.
+  static IngressResult validateStructure(std::string_view json_input) noexcept;
 
-  // Parse JSON-LD document with SIMD acceleration
-  // - Uses simdjson::ondemand parser for streaming
-  // - Returns error code + digest, never throws exceptions
-  // - Deterministic: same input always produces same digest
-  IngressResult parseJsonLd(std::string_view json_input) noexcept;
+  // Canonical JSON normalization:
+  // - object keys sorted lexicographically (byte order)
+  // - arrays preserved order
+  // - strings escaped deterministically
+  // - numbers formatted deterministically (no locale, stable)
+  // - whitespace removed
+  static IngressResult normalizeJsonLd(std::string_view json_input,
+                                      std::string& normalized_output) noexcept;
 
-  // Validate structural correctness only (no semantic checks)
-  // - Checks JSON syntax, nesting depth, bracket matching
-  // - No type validation or @context checking
-  IngressResult validateStructure(std::string_view json_input) noexcept;
+  // Compute deterministic digest (hex string) for a normalized JSON string.
+  static std::string compute_digest(std::string_view normalized_json,
+                                   uint32_t validation_mask,
+                                   IngressErrorCode error_code) noexcept;
 
-  // Deterministic normalization to canonical form
-  // - Alphabetical field ordering at all nesting levels
-  // - UTF-8 NFC normalization
-  // - Consistent whitespace removal
-  // - Number canonicalization
-  // - Output: normalized_output parameter filled, digest computed
-  IngressResult normalizeJsonLd(std::string_view json_input,
-                                std::string& normalized_output) noexcept;
+  // Compatibility hook: historically used for a slower parser fallback.
+  // In this implementation it is *implemented* and simply calls parseJsonLd.
+  static IngressResult fallback_parse(std::string_view json_input) noexcept;
 
  private:
-  // SIMD technique flags (set by parser)
-  enum class SimdTechnique : uint32_t {
-    StructuralScanning = 1u << 0,   // SIMD byte classification
-    QuoteDetection = 1u << 1,       // SIMD vectorized quote pairing
-    NumberValidation = 1u << 2,     // SIMD digit classification
-    BracePairing = 1u << 3,         // Branchless brace/bracket pairing
-    ErrorClassification = 1u << 4,  // Bitmask error classification
+  struct DialectDetection {
+    bool is_json = false;
+    bool is_turtle = false;
+    bool is_rdfxml = false;
+    bool is_ntriples = false;
+    IngressErrorCode error = IngressErrorCode::OK;
   };
 
-  // Compute SHA256 digest of canonical JSON-LD
-  // - Includes validation bitmask and error code
-  // - Deterministic across all runs and machines
-  std::string compute_digest(std::string_view normalized_json,
-                             uint32_t validation_mask,
-                             IngressErrorCode error_code) noexcept;
+  static DialectDetection detectDialect(std::string_view input) noexcept;
 
-  // Fallback to native C++ parser (explicit, not implicit)
-  // - Called only on non-SIMD paths or simdjson parse failures
-  IngressResult fallback_parse(std::string_view json_input) noexcept;
+  static void appendEscapedJsonString(std::string& out,
+                                     std::string_view s) noexcept;
 };
 
 }  // namespace qlever::ingress
 
-#endif  // QLEVER_ENGINE_INGRESS_SIMD_JSON_INGRESS_WRAPPER_H
+#endif  // QLEVER_ENGINE_INGRESS_SIMDJSON_INGRESS_WRAPPER_H
